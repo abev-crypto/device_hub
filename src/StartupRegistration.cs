@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using Microsoft.Win32;
 
@@ -7,7 +8,7 @@ internal static class StartupRegistration
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string ValueName = "G600 Studio";
-    private static string Executable => Path.Combine(
+    internal static string InstalledExecutable => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "G600Studio", "Startup", "G600Studio.exe");
 
@@ -26,34 +27,66 @@ internal static class StartupRegistration
             return;
         }
 
-        var source = Environment.ProcessPath;
-        if (source is null || !string.IsNullOrEmpty(Assembly.GetEntryAssembly()?.Location))
-            throw new IOException("配布版の G600Studio.exe からスタートアップに登録してください。");
+        if (!File.Exists(InstalledExecutable))
+            InstallCopy();
+        RegisterInstalled();
+    }
 
-        var target = Executable;
-        var command = $"\"{target}\" --startup";
+    internal static void RegisterInstalled()
+    {
+        var command = $"\"{InstalledExecutable}\" --startup";
         if (command.Length > 260)
             throw new IOException("スタートアップ用のファイルパスが長すぎます。");
-        StageExecutable(source, target);
         using var key = Registry.CurrentUser.CreateSubKey(RunKey);
         key.SetValue(ValueName, command, RegistryValueKind.String);
     }
 
-    internal static void StageExecutable(string source, string target)
+    [UnconditionalSuppressMessage("SingleFile", "IL3000", Justification = "An empty assembly location identifies the single-file distribution.")]
+    internal static void InstallCopy(Action? beforeReplace = null)
     {
+        var source = Environment.ProcessPath;
+        if (source is null || !string.IsNullOrEmpty(Assembly.GetEntryAssembly()?.Location))
+            throw new IOException("Device Hub の配布用セットアップを実行してください。");
+
+        var target = InstalledExecutable;
         if (source.Equals(target, StringComparison.OrdinalIgnoreCase))
+        {
+            beforeReplace?.Invoke();
             return;
+        }
 
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         var staged = target + $".{Guid.NewGuid():N}.tmp";
         try
         {
             File.Copy(source, staged);
-            File.Move(staged, target, overwrite: true);
+            beforeReplace?.Invoke();
+            if (File.Exists(target))
+                File.Replace(staged, target, staged + ".previous");
+            else
+                File.Move(staged, target);
+
+            RemovePreviousCopies();
         }
         finally
         {
-            File.Delete(staged);
+            TryDelete(staged);
         }
+    }
+
+    internal static void RemovePreviousCopies()
+    {
+        var directory = Path.GetDirectoryName(InstalledExecutable)!;
+        // Windows can keep the replaced executable mapped until the old process exits.
+        foreach (var path in Directory.EnumerateFiles(directory, "G600Studio.exe.*.tmp.previous",
+            new EnumerationOptions { IgnoreInaccessible = true }))
+            TryDelete(path);
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 }

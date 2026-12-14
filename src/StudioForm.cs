@@ -1,18 +1,12 @@
+using static G600Studio.Widgets;
 using System.ComponentModel;
 
 namespace G600Studio;
 
+internal enum StudioPage { G600, Ergo68, Trackball61, Gamepad, Mixer, Desktop }
+
 internal sealed class StudioForm : Form
 {
-    private static readonly Color Canvas = Color.FromArgb(20, 24, 31);
-    private static readonly Color Surface = Color.FromArgb(30, 36, 46);
-    private static readonly Color ControlColor = Color.FromArgb(42, 51, 65);
-    private static readonly Color Ink = Color.FromArgb(241, 246, 252);
-    private static readonly Color Muted = Color.FromArgb(177, 192, 208);
-    private static readonly Color Accent = Color.FromArgb(107, 225, 197);
-    private static readonly Color AccentBackground = Color.FromArgb(31, 71, 71);
-    private static readonly Color Alert = Color.FromArgb(255, 181, 161);
-
     private readonly Label connection = LabelFor("未接続", 10, Muted);
     private readonly Label title = LabelFor("ボタン割り当て", 24, Ink, true);
     private readonly Label status = LabelFor("G600 の設定を読み込んでいます…", 9, Muted);
@@ -26,7 +20,23 @@ internal sealed class StudioForm : Form
     private readonly Panel body = new();
     private readonly FlowLayoutPanel disconnected = OpaqueSurface(Row(), Canvas);
     private readonly Page?[] pages = new Page[3];
-    private readonly TableLayoutPanel layout = new();
+    private readonly Panel workspace = new() { Dock = DockStyle.Fill, Margin = Padding.Empty };
+    private readonly TableLayoutPanel mousePage;
+    private readonly FlowLayoutPanel mouseMenu = Stack();
+    private readonly Button[] deviceButtons =
+        [ButtonFor("G600", 178), ButtonFor("Ergo68 キーマップ", 178), ButtonFor("Trackball 61", 178),
+         ButtonFor("ゲームパッド", 178), ButtonFor("オーディオミキサー", 178), ButtonFor("統合プロファイル", 178)];
+    private readonly DesktopService desktop;
+    private DesktopPage? desktopPage;
+    private readonly Audio.MixerService mixer;
+    private Audio.MixerPage? mixerPage;
+    private readonly GamepadService gamepad;
+    private ErgoPage? keyboardPage;
+    private ErgoPage? trackballPage;
+    private GamepadPage? gamepadPage;
+    private StudioPage? selectedDevice;
+    private Control? activePage;
+    private bool mouseLoaded;
 
     private Profile[] original = [];
     private Profile[] edited = [];
@@ -43,19 +53,28 @@ internal sealed class StudioForm : Form
     private bool refreshingPage;
     private Control? displayed;
 
-    public StudioForm()
+    private readonly DeviceBridge bridge;
+    private Dictionary<int, MapAction> routes;
+    private readonly bool[] needsRouteSave = new bool[3];
+
+    public StudioForm(DeviceBridge bridge, GamepadService gamepad, Audio.MixerService mixer, DesktopService desktop)
     {
-        Text = "G600 Studio";
+        this.desktop = desktop;
+        this.bridge = bridge;
+        this.gamepad = gamepad;
+        this.mixer = mixer;
+        routes = bridge.Settings.Routes(true);
+        Text = "Device Hub";
         AutoScaleMode = AutoScaleMode.Dpi;
         DoubleBuffered = true;
         Font = new Font("Yu Gothic UI", 10);
         BackColor = Canvas;
         ForeColor = Ink;
-        MinimumSize = new Size(915, 720);
-        ClientSize = new Size(1030, 730);
+        MinimumSize = new Size(1090, 680);
+        ClientSize = new Size(1190, 730);
         StartPosition = FormStartPosition.CenterScreen;
 
-        layout.Dock = DockStyle.Fill;
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill };
         layout.ColumnCount = 2;
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 218));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -65,24 +84,40 @@ internal sealed class StudioForm : Form
 
         var sidebar = OpaqueSurface(Stack(new Padding(19, 24, 12, 12)), Surface);
         sidebar.Dock = DockStyle.Fill;
+        sidebar.AutoSize = false;
+        sidebar.AutoScroll = true;
         sidebar.Margin = Padding.Empty;
-        sidebar.Controls.Add(LabelFor("G600 Studio", 20, Ink, true));
-        sidebar.Controls.Add(connection);
-        Space(sidebar, 30);
-        sidebar.Controls.Add(LabelFor("本体メモリ", 10, Muted, true));
+        sidebar.Controls.Add(LabelFor("Device Hub", 20, Ink, true));
+        Space(sidebar, 16);
+        for (int i = 0; i < deviceButtons.Length; i++)
+        {
+            var destination = (StudioPage)i;
+            var button = deviceButtons[i];
+            button.TextAlign = ContentAlignment.MiddleLeft;
+            button.Padding = new Padding(8, 0, 0, 0);
+            button.Click += (_, _) => ShowPage(destination);
+            sidebar.Controls.Add(button);
+        }
+
+        Space(sidebar, 24);
+        sidebar.Controls.Add(mouseMenu);
+        mouseMenu.Controls.Add(connection);
+        Space(mouseMenu, 12);
+        mouseMenu.Controls.Add(LabelFor("本体メモリ", 10, Muted, true));
         foreach (var (button, index) in modeButtons.Select((button, index) => (button, index)))
         {
             button.TextAlign = ContentAlignment.MiddleLeft;
             button.Padding = new Padding(8, 0, 0, 0);
-            button.Click += (_, _) => { mode = index; RenderPage(); };
-            sidebar.Controls.Add(button);
+            button.Click += (_, _) => { if (mode != index) { mode = index; RenderPage(); } };
+            mouseMenu.Controls.Add(button);
         }
-        Space(sidebar, 22);
-        sidebar.Controls.Add(reload);
-        sidebar.Controls.Add(restore);
-        Space(sidebar, 16);
-        sidebar.Controls.Add(startup);
+        Space(mouseMenu, 16);
+        mouseMenu.Controls.Add(reload);
+        mouseMenu.Controls.Add(restore);
+        Space(mouseMenu, 12);
+        mouseMenu.Controls.Add(startup);
         layout.Controls.Add(sidebar, 0, 0);
+        layout.Controls.Add(workspace, 1, 0);
 
         var main = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 19, 24, 10), Margin = Padding.Empty, RowCount = 3, ColumnCount = 1 };
         main.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -101,7 +136,7 @@ internal sealed class StudioForm : Form
         var navigation = Row();
         foreach (var (button, index) in pageButtons.Select((button, index) => (button, index)))
         {
-            button.Click += (_, _) => { page = index; RenderPage(); };
+            button.Click += (_, _) => { if (page != index) { page = index; RenderPage(); } };
             navigation.Controls.Add(button);
         }
         header.Controls.Add(navigation, 0, 1);
@@ -128,18 +163,110 @@ internal sealed class StudioForm : Form
         status.MaximumSize = new Size(690, 0);
         footer.Controls.Add(status, 0, 1);
         main.Controls.Add(footer, 0, 2);
-        layout.Controls.Add(main, 1, 0);
-
-        Shown += async (_, _) => await Reload(false);
+        mousePage = main;
+        workspace.Controls.Add(main);
         reload.Click += async (_, _) => await Reload(true);
         save.Click += async (_, _) => await Save();
         useMode.Click += async (_, _) => await ActivateMode();
         restore.Click += (_, _) => LoadBackup();
         startup.Click += async (_, _) => await ToggleStartup();
-        FormClosing += (_, args) => args.Cancel = args.CloseReason != CloseReason.WindowsShutDown &&
-            (busy || startupBusy || !ConfirmDiscard("終了しますか？"));
+        FormClosing += (_, args) =>
+        {
+            if (args.CloseReason == CloseReason.WindowsShutDown) return;
+            args.Cancel = busy || startupBusy || keyboardPage?.Busy == true || trackballPage?.Busy == true || !ConfirmClose();
+        };
         RefreshStartup();
         RenderPage();
+    }
+
+    public void ShowPage(StudioPage destination)
+    {
+        if (selectedDevice == destination) return;
+        ErgoPage? newKeyboard = null;
+        Control next = destination switch
+        {
+            StudioPage.G600 => mousePage,
+            StudioPage.Ergo68 => keyboardPage ??= newKeyboard = new ErgoPage(bridge, KeyboardModel.Ergo68),
+            StudioPage.Trackball61 => trackballPage ??= newKeyboard = new ErgoPage(bridge, KeyboardModel.Trackball61),
+            StudioPage.Gamepad => gamepadPage ??= new GamepadPage(gamepad),
+            StudioPage.Mixer => mixerPage ??= new Audio.MixerPage(mixer),
+            StudioPage.Desktop => desktopPage ??= new DesktopPage(desktop),
+            _ => throw new ArgumentOutOfRangeException(nameof(destination))
+        };
+        workspace.SuspendLayout();
+        try
+        {
+            if (selectedDevice is { } previous) Highlight(deviceButtons[(int)previous], false);
+            Highlight(deviceButtons[(int)destination], true);
+            if (selectedDevice == StudioPage.Gamepad) gamepadPage!.SetEditing(false);
+            if (activePage != null) SetPageVisible(activePage, false);
+            else mousePage.Visible = destination == StudioPage.G600;
+            SetPageVisible(next, true, workspace);
+            activePage = next;
+            selectedDevice = destination;
+            SetPageVisible(mouseMenu, destination == StudioPage.G600);
+            if (destination == StudioPage.Gamepad) gamepadPage!.SetEditing(true);
+        }
+        finally { workspace.ResumeLayout(true); }
+
+        if (destination == StudioPage.G600 && !mouseLoaded)
+        {
+            mouseLoaded = true;
+            _ = Reload(false);
+        }
+        if (newKeyboard != null) _ = newKeyboard.Reload();
+    }
+
+    private static void SetPageVisible(Control view, bool visible, Panel? host = null)
+    {
+        if (view.Visible == visible && view.Parent?.Visible == true) return;
+        // A visibility change cascades through nested AutoSize containers. Let
+        // each container calculate its new preferred size once, inside out.
+        var containers = new List<Control>();
+        void Suspend(Control parent)
+        {
+            parent.SuspendLayout();
+            containers.Add(parent);
+            foreach (Control child in parent.Controls)
+                if (child.HasChildren) Suspend(child);
+        }
+        Suspend(view);
+        try
+        {
+            if (host != null && view.Parent == null)
+            {
+                view.Bounds = host.ClientRectangle;
+                view.Dock = DockStyle.Fill;
+                host.Controls.Add(view);
+            }
+            view.Visible = visible;
+        }
+        finally
+        {
+            for (int i = containers.Count - 1; i >= 0; --i)
+                containers[i].ResumeLayout(visible);
+        }
+    }
+
+    internal bool HasUnsavedEdits => UnsavedDevices().Count != 0;
+
+    private List<string> UnsavedDevices()
+    {
+        var unsaved = new List<string>();
+        if (HasUnsavedChanges) unsaved.Add("G600");
+        if (keyboardPage?.HasUnsavedChanges == true) unsaved.Add("Ergo68");
+        if (trackballPage?.HasUnsavedChanges == true) unsaved.Add("Trackball 61");
+        if (gamepadPage?.HasUnsavedChanges == true) unsaved.Add("ゲームパッド");
+        if (desktopPage?.HasUnsavedChanges == true) unsaved.Add("統合プロファイル");
+        return unsaved;
+    }
+
+    private bool ConfirmClose()
+    {
+        var unsaved = UnsavedDevices();
+        return unsaved.Count == 0 ||
+            MessageBox.Show(this, $"未保存の変更があります（{string.Join("、", unsaved)}）。破棄して閉じますか？",
+                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -165,7 +292,40 @@ internal sealed class StudioForm : Form
     }
 
     private Profile Current => edited[mode];
-    private bool Dirty(int index) => !original[index].Bytes.SequenceEqual(edited[index].Bytes);
+    private static IEnumerable<int> Signals(Profile profile, bool includeModified = false)
+    {
+        foreach (bool shift in new[] { false, true })
+        for (int n = 1; n <= 20; n++)
+        {
+            var b = profile.Button(n, shift);
+            if (b.Action == 0 && (includeModified || b.Modifiers == 0)) yield return b.Key;
+        }
+    }
+
+    private MapAction? Target(Binding b) => b.Action == 0 && b.Modifiers == 0 ? routes.GetValueOrDefault(b.Key) : null;
+    private bool Dirty(int index) => needsRouteSave[index] || !original[index].Bytes.SequenceEqual(edited[index].Bytes) ||
+        MapSignals.Different(routes, bridge.Settings.Routes(true), Signals(edited[index]));
+
+    private bool OtherButtonUses(int code)
+    {
+        for (int m = 0; m < edited.Length; m++)
+        foreach (bool shift in new[] { false, true })
+        for (int n = 1; n <= 20; n++)
+        {
+            if (m == mode && n == selectedButton && shift == shifted) continue;
+            var before = original[m].Button(n, shift);
+            var after = edited[m].Button(n, shift);
+            if ((before.Action == 0 && before.Key == code) || (after.Action == 0 && after.Key == code)) return true;
+        }
+        return false;
+    }
+
+    private Dictionary<int, MapAction> SavedRoutes(int index)
+    {
+        var result = MapSignals.Used(bridge.Settings.Routes(true), original.Where((_, i) => i != index).SelectMany(p => Signals(p)));
+        foreach (var (key, action) in MapSignals.Used(routes, Signals(edited[index]))) result[key] = action;
+        return result;
+    }
 
     private void RefreshStartup()
     {
@@ -209,9 +369,11 @@ internal sealed class StudioForm : Form
         }
     }
 
+    private bool HasUnsavedChanges => Enumerable.Range(0, edited.Length).Any(Dirty);
+
     private bool ConfirmDiscard(string message)
     {
-        return edited.Length == 0 || !Enumerable.Range(0, edited.Length).Any(Dirty) ||
+        return !HasUnsavedChanges ||
             MessageBox.Show(this, $"未保存の変更を破棄して{message}", Text, MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
     }
@@ -232,6 +394,8 @@ internal sealed class StudioForm : Form
             devicePath = result.Path;
             activeMode = result.Profile;
             activeDpi = result.DpiSlot;
+            routes = bridge.Settings.Routes(true);
+            Array.Clear(needsRouteSave);
             original = result.profiles;
             edited = original.Select(profile => profile.Copy()).ToArray();
             mode = activeMode is >= 0 and < G600Device.ProfileCount ? activeMode : 0;
@@ -246,6 +410,8 @@ internal sealed class StudioForm : Form
         var index = mode;
         var baseline = original[index];
         var desired = Current.Copy();
+        var savedRoutes = SavedRoutes(index);
+        var beforeRoutes = MapSignals.Used(bridge.Settings.Routes(true), Signals(baseline));
         if (!Dirty(index))
             return;
 
@@ -263,7 +429,8 @@ internal sealed class StudioForm : Form
             if (!actual.Bytes.SequenceEqual(baseline.Bytes))
                 throw new IOException("本体の設定が読み込み後に変わりました。再読み込みしてください。");
 
-            var backup = BackupFile.Save(index, actual);
+            if (desired.Bytes.SequenceEqual(actual.Bytes)) return desired;
+            var backup = BackupFile.Save(index, actual, beforeRoutes);
             try
             {
                 device.WriteProfile(index, desired.Bytes);
@@ -289,6 +456,10 @@ internal sealed class StudioForm : Form
         }, saved =>
         {
             original[index] = saved;
+            needsRouteSave[index] = true;
+            bridge.SaveRoutes(true, savedRoutes);
+            needsRouteSave[index] = false;
+            routes = MapSignals.Used(routes, edited.SelectMany(p => Signals(p)).Concat(savedRoutes.Keys));
             edited[index] = saved.Copy();
             SetStatus($"モード {index + 1} を保存し、読み戻しを確認しました。使用するには「このモードを使用」を押してください。");
             RenderPage();
@@ -371,7 +542,23 @@ internal sealed class StudioForm : Form
             return;
         try
         {
-            edited[mode] = BackupFile.Read(dialog.FileName, mode);
+            var restored = BackupFile.Read(dialog.FileName, mode, out var saved);
+            if (saved != null)
+            {
+                var otherCodes = edited.Where((_, i) => i != mode).Concat(original.Where((_, i) => i != mode))
+                    .SelectMany(p => Signals(p, true)).ToHashSet();
+                var next = new Dictionary<int, MapAction>(routes);
+                foreach (int code in Signals(restored, true).Where(MapSignals.IsFunction).Distinct())
+                {
+                    var target = saved.GetValueOrDefault(code);
+                    if (next.GetValueOrDefault(code) != target && otherCodes.Contains(code))
+                        throw new InvalidDataException("バックアップの機器操作用信号を別のモードが使用しています。");
+                    if (target == null) next.Remove(code);
+                    else next[code] = target;
+                }
+                routes = next;
+            }
+            edited[mode] = restored;
             SetStatus("バックアップを読み込みました。「本体に保存」で反映します。");
             RenderPage();
         }
@@ -388,7 +575,7 @@ internal sealed class StudioForm : Form
         RefreshControls();
         try
         {
-            complete(await Task.Run(operation));
+            await bridge.WhileEditing(async () => complete(await Task.Run(operation)));
         }
         catch (Exception error) when (error is IOException or Win32Exception or UnauthorizedAccessException)
         {
@@ -457,10 +644,14 @@ internal sealed class StudioForm : Form
         }
         if (displayed != next)
         {
-            if (displayed is not null)
-                displayed.Visible = false;
-            next.Visible = true;
-            displayed = next;
+            body.SuspendLayout();
+            try
+            {
+                if (displayed is not null) SetPageVisible(displayed, false);
+                SetPageVisible(next, true);
+                displayed = next;
+            }
+            finally { body.ResumeLayout(true); }
         }
         RefreshControls();
     }
@@ -504,21 +695,25 @@ internal sealed class StudioForm : Form
         map.Margin = new Padding(0, 0, 13, 0);
         var editor = OpaqueSurface(Stack(new Padding(13)), Surface);
         editor.MinimumSize = new Size(244, 328);
-        columns.Controls.AddRange([map, editor]);
-        pane.Controls.Add(columns);
-
+        map.SuspendLayout();
+        editor.SuspendLayout();
         var buttonTiles = new Dictionary<int, Button>();
         PanelGrid(map, "サイドボタン", 9, 20, 3, buttonTiles);
         PanelGrid(map, "上面・ホイール", 1, 8, 4, buttonTiles);
+        map.ResumeLayout();
         void RefreshTile(int number)
         {
             var tile = buttonTiles[number];
-            var caption = Current.Button(number, shifted).Caption;
+            var binding = Current.Button(number, shifted);
+            var caption = Target(binding)?.Caption ?? binding.Caption;
             tile.Text = $"G{number}\n{caption}";
             tile.AccessibleName = $"G{number} {Bindings.ButtonName(number)} {caption}";
             Highlight(tile, number == selectedButton);
         }
         var refreshEditor = BuildBindingEditor(editor, () => RefreshTile(selectedButton));
+        editor.ResumeLayout();
+        columns.Controls.AddRange([map, editor]);
+        pane.Controls.Add(columns);
         void Select(int number)
         {
             if (number == selectedButton)
@@ -571,12 +766,26 @@ internal sealed class StudioForm : Form
         editor.Controls.Add(heading);
         editor.Controls.Add(name);
         Space(editor, 10);
-        var actions = new List<Choice> { new(-1, "割り当てなし"), new(0, "キー / ショートカット") };
+        var actions = new List<Choice> { new(-1, "割り当てなし"), new(0, "キー / ショートカット"), new(-2, "Ergo68 レイヤー（押下中）") };
         actions.AddRange(Bindings.Actions.Select(item => new Choice(item.Key, item.Value)));
         var action = ChoiceFor("ボタンの動作", 206, actions);
         var key = ChoiceFor("送信するキー", 206, Bindings.Keys.Select(item => new Choice(item.Key, item.Value)));
         editor.Controls.Add(action);
         editor.Controls.Add(key);
+        var linkPanel = Stack();
+        linkPanel.Controls.Add(LabelFor("押している間のレイヤー", 9, Muted));
+        var layer = ChoiceFor("Ergo68 レイヤー", 206, Enumerable.Range(1, 31).Select(i => new Choice(i, $"Ergo68  L{i}")));
+        SelectChoice(layer, 2);
+        linkPanel.Controls.Add(layer);
+        var lighting = Stack();
+        var lit = new CheckBox { Text = "点灯色", Checked = true, AutoSize = true };
+        var swatch = new LedColorField("Ergo68 点灯色", 206);
+        int rgb = 0x408bff;
+        lighting.Controls.AddRange([lit, swatch]);
+        linkPanel.Controls.Add(lighting);
+        linkPanel.Controls.Add(LabelFor("Ergo68 連携ファーム使用", 9, Muted));
+        editor.Controls.Add(linkPanel);
+        var modifiers = Stack();
         var checks = new CheckBox[8];
         for (var start = 0; start < 8; start += 2)
         {
@@ -591,13 +800,45 @@ internal sealed class StudioForm : Form
                 };
                 row.Controls.Add(checks[bit]);
             }
-            editor.Controls.Add(row);
+            modifiers.Controls.Add(row);
+        }
+        editor.Controls.Add(modifiers);
+        void ShowOptions(int type)
+        {
+            linkPanel.Visible = type == -2;
+            key.Visible = modifiers.Visible = type != -2;
+            swatch.Enabled = lit.Checked;
+            swatch.SetRgb(Color.FromArgb(unchecked((int)0xff000000) | rgb));
         }
         void Change()
         {
             if (updating || action.SelectedItem is not Choice || key.SelectedItem is not Choice)
                 return;
             var type = Selected(action);
+            ShowOptions(type);
+            if (type == -2)
+            {
+                var target = new MapAction(MapOperation.Layer, Selected(layer), lit.Checked ? rgb : null);
+                try
+                {
+                    var occupied = original.Concat(edited).SelectMany(p => Signals(p, true));
+                    int current = Current.Button(selectedButton, shifted).Key;
+                    int signal;
+                    if (MapSignals.IsFunction(current) && !bridge.ReservedSignals.Contains(current) &&
+                        Current.Button(selectedButton, shifted).Action == 0 && !OtherButtonUses(current))
+                    {
+                        signal = current;
+                        routes[current] = target;
+                    }
+                    else signal = MapSignals.Allocate(routes, target, Enumerable.Range(MapSignals.F13, 12).Reverse().Except(bridge.ReservedSignals),
+                        occupied, bridge.Settings.Routes(true).Keys);
+                    Current.SetButton(selectedButton, shifted, new Binding(0, 0, (byte)signal));
+                    onChange();
+                    RefreshControls();
+                }
+                catch (InvalidOperationException ex) { RenderPage(); SetStatus(ex.Message, true); }
+                return;
+            }
             var keystroke = type == 0;
             key.Enabled = keystroke;
             byte mask = 0;
@@ -614,11 +855,37 @@ internal sealed class StudioForm : Form
                 _ when type == initial.Action => initial,
                 _ => new Binding((byte)type, 0, 0)
             };
+            if (keystroke && routes.ContainsKey(binding.Key))
+            {
+                if (OtherButtonUses(binding.Key))
+                {
+                    RenderPage();
+                    SetStatus("この F キーは他のボタンの Ergo68 操作で使用中です。", true);
+                    return;
+                }
+                routes.Remove(binding.Key);
+            }
             Current.SetButton(selectedButton, shifted, binding);
             onChange();
             RefreshControls();
         }
-        action.SelectedIndexChanged += (_, _) => Change();
+        action.SelectedIndexChanged += (_, _) =>
+        {
+            if (!updating && action.SelectedItem is Choice { Value: 0 } && Target(Current.Button(selectedButton, shifted)) != null)
+            {
+                updating = true;
+                SelectChoice(key, 0);
+                updating = false;
+            }
+            Change();
+        };
+        layer.SelectedIndexChanged += (_, _) => Change();
+        lit.CheckedChanged += (_, _) => Change();
+        swatch.Applied += value =>
+        {
+            rgb = value.Rgb.ToArgb() & 0xffffff;
+            Change();
+        };
         key.SelectedIndexChanged += (_, _) => Change();
         foreach (var check in checks)
             check.CheckedChanged += (_, _) => Change();
@@ -631,7 +898,15 @@ internal sealed class StudioForm : Form
                 initial = Current.Button(selectedButton, shifted);
                 heading.Text = $"G{selectedButton}";
                 name.Text = Bindings.ButtonName(selectedButton);
-                SelectChoice(action, initial.Action != 0 ? initial.Action : initial == default ? -1 : 0);
+                var target = Target(initial);
+                SelectChoice(action, target != null ? -2 : initial.Action != 0 ? initial.Action : initial == default ? -1 : 0);
+                if (target != null)
+                {
+                    SelectChoice(layer, target.Number);
+                    lit.Checked = target.Rgb.HasValue;
+                    if (target.Rgb.HasValue) rgb = target.Rgb.Value;
+                }
+                ShowOptions(Selected(action));
                 SelectChoice(key, initial.Key);
                 var keystroke = Selected(action) == 0;
                 key.Enabled = keystroke;
@@ -658,18 +933,18 @@ internal sealed class StudioForm : Form
         card.Controls.Add(header);
         Space(card, 10);
         var row = Row();
-        var slots = new ComboBox[4];
+        var slots = new Action<int>[4];
         for (var index = 0; index < 4; index++)
         {
             var slot = index;
-            slots[index] = AddChoice(row, $"スロット {slot + 1}", dpiOptions, value => Current.SetDpi(slot, value), 112);
+            slots[index] = DpiChoice(row, $"スロット {slot + 1}", value => Current.SetDpi(slot, value), 112);
         }
         card.Controls.Add(row);
         Space(card, 12);
         var options = Row();
         var defaultSlot = AddChoice(options, "開始 DPI", Enumerable.Range(1, 4).Select(slot => new Choice(slot, $"スロット {slot}")),
             value => Current.DefaultSlot = (byte)value);
-        var shift = AddChoice(options, "DPI シフト", dpiOptions, value => Current.ShiftDpi = value);
+        var shift = DpiChoice(options, "DPI シフト", value => Current.ShiftDpi = value, 135);
         var rate = AddChoice(options, "USB レポートレート", Enumerable.Range(0, 8).Select(rate => new Choice(rate, $"{1000 / (rate + 1)} Hz")),
             value => Current.Rate = (byte)value, 158);
         card.Controls.Add(options);
@@ -685,6 +960,38 @@ internal sealed class StudioForm : Form
         actions.Controls.AddRange([liveSlot, apply]);
         live.Controls.Add(actions);
         pane.Controls.Add(live);
+
+        // Creating five native lists of 162 entries blocks the first tab switch.
+        // Show each stored value immediately and fill its list before first input.
+        Action<int> DpiChoice(FlowLayoutPanel parent, string label, Action<int> change, int width)
+        {
+            bool populated = false;
+            var box = AddChoice(parent, label, [], value => { if (populated) change(value); }, width);
+            box.Enter += (_, _) =>
+            {
+                if (populated || box.SelectedItem is not Choice selected) return;
+                box.BeginUpdate();
+                try
+                {
+                    box.Items.Clear();
+                    box.Items.AddRange(dpiOptions.ToArray());
+                    SelectChoice(box, selected.Value);
+                    populated = true;
+                }
+                finally { box.EndUpdate(); }
+            };
+            return value =>
+            {
+                if (box.SelectedItem is Choice current && current.Value == value) return;
+                if (!populated)
+                {
+                    box.Items.Clear();
+                    if (dpiOptions.Find(option => option.Value == value) is { } option) box.Items.Add(option);
+                }
+                SelectChoice(box, value);
+            };
+        }
+
         return () =>
         {
             var stored = original[mode];
@@ -692,9 +999,9 @@ internal sealed class StudioForm : Form
                 ? $"使用中  •  {stored.Dpi(activeDpi)} DPI（スロット {activeDpi + 1}）"
                 : "モードごとに最大 4 段階を保存できます。";
             for (var index = 0; index < slots.Length; index++)
-                SelectChoice(slots[index], Current.Dpi(index));
+                slots[index](Current.Dpi(index));
             SelectChoice(defaultSlot, Current.DefaultSlot);
-            SelectChoice(shift, Current.ShiftDpi);
+            shift(Current.ShiftDpi);
             SelectChoice(rate, Current.Rate);
 
             var available = Enumerable.Range(0, 4).Where(slot => stored.Dpi(slot) != 0)
@@ -744,26 +1051,15 @@ internal sealed class StudioForm : Form
         var column = Stack();
         column.Margin = new Padding(0, 0, 14, 0);
         column.Controls.Add(LabelFor(label, 10, Muted, true));
-        var button = ButtonFor("", 140);
-        void Display()
+        var field = new LedColorField(label);
+        field.Applied += value =>
         {
-            var color = Current.Led(shift);
-            button.Text = $"#{color.R:X2}{color.G:X2}{color.B:X2}";
-            button.BackColor = color;
-            button.ForeColor = color.GetBrightness() > 0.52 ? Color.Black : Color.White;
-        }
-        button.Click += (_, _) =>
-        {
-            using var picker = new ColorDialog { Color = Current.Led(shift), FullOpen = true };
-            if (picker.ShowDialog(this) != DialogResult.OK)
-                return;
-            Current.SetLed(shift, picker.Color);
-            Display();
+            Current.SetLed(shift, value.Rgb);
             RefreshControls();
         };
-        column.Controls.Add(button);
+        column.Controls.Add(field);
         parent.Controls.Add(column);
-        return Display;
+        return () => field.SetRgb(Current.Led(shift));
     }
 
     private ComboBox AddChoice(FlowLayoutPanel parent, string label, IEnumerable<Choice> options, Action<int> change, int width = 135)
@@ -812,87 +1108,8 @@ internal sealed class StudioForm : Form
 
     private static ComboBox ChoiceFor(string label, int width, IEnumerable<Choice> items)
     {
-        var box = new ComboBox
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList, BackColor = ControlColor, ForeColor = Ink,
-            DrawMode = DrawMode.OwnerDrawFixed, FlatStyle = FlatStyle.Flat, Width = width,
-            AccessibleName = label, MaxDropDownItems = 14,
-            Margin = new Padding(0, 0, 0, 6)
-        };
-        box.DrawItem += (_, item) =>
-        {
-            var selected = (item.State & DrawItemState.Selected) != 0;
-            using var fill = new SolidBrush(selected ? AccentBackground : ControlColor);
-            item.Graphics.FillRectangle(fill, item.Bounds);
-            if (item.Index >= 0)
-            {
-                var bounds = new Rectangle(item.Bounds.X + 5, item.Bounds.Y, item.Bounds.Width - 8, item.Bounds.Height);
-                TextRenderer.DrawText(item.Graphics, box.GetItemText(box.Items[item.Index]), box.Font, bounds,
-                    !box.Enabled ? Muted : selected ? Accent : Ink,
-                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
-            }
-            item.DrawFocusRectangle();
-        };
+        var box = Selector(width, label);
         box.Items.AddRange(items.ToArray());
         return box;
-    }
-
-    private static FlowLayoutPanel Card() => OpaqueSurface(Stack(new Padding(16)), Surface);
-
-    private static T OpaqueSurface<T>(T panel, Color color) where T : Panel
-    {
-        panel.BackColor = color;
-        panel.HandleCreated += (_, _) => panel.BeginInvoke(() =>
-        {
-            // Let the panel create its child controls before redirecting their paint output.
-            if (panel.IsHandleCreated)
-                WindowBackdrop.MakeOpaque(panel.Handle);
-        });
-        return panel;
-    }
-
-    private static FlowLayoutPanel Stack(Padding padding = default) => new()
-    {
-        FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true,
-        AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = Padding.Empty, Padding = padding
-    };
-
-    private static FlowLayoutPanel Row() => new()
-    {
-        FlowDirection = FlowDirection.LeftToRight, WrapContents = false, AutoSize = true,
-        AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = Padding.Empty
-    };
-
-    private static void Space(FlowLayoutPanel panel, int height) =>
-        panel.Controls.Add(new Panel { Width = 1, Height = height, Margin = Padding.Empty, TabStop = false });
-
-    private static Label LabelFor(string text, float size, Color color, bool bold = false) => new()
-    {
-        Text = text, ForeColor = color, AutoSize = true, Margin = new Padding(0, 0, 0, 5),
-        Font = new Font("Yu Gothic UI", size, bold ? FontStyle.Bold : FontStyle.Regular)
-    };
-
-    private static void Highlight(Button button, bool selected)
-    {
-        var background = selected ? AccentBackground : ControlColor;
-        var border = selected ? Accent : ControlColor;
-        if (button.BackColor != background)
-            button.BackColor = background;
-        if (button.ForeColor != (selected ? Accent : Ink))
-            button.ForeColor = selected ? Accent : Ink;
-        if (button.FlatAppearance.BorderColor != border)
-            button.FlatAppearance.BorderColor = border;
-    }
-
-    private static Button ButtonFor(string text, int width, bool primary = false)
-    {
-        var button = new Button
-        {
-            Text = text, Size = new Size(width, 35), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand,
-            BackColor = primary ? Accent : ControlColor, ForeColor = primary ? Canvas : Ink,
-            Margin = new Padding(0, 0, 7, 6), UseVisualStyleBackColor = false
-        };
-        button.FlatAppearance.BorderColor = primary ? Accent : ControlColor;
-        return button;
     }
 }

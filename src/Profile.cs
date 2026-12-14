@@ -115,25 +115,25 @@ internal static class Bindings
     }
 }
 
-internal sealed record BackupFile(string Format, int Mode, string Report)
+internal sealed record BackupFile(string Format, int Mode, string Report, Dictionary<int, MapAction>? Actions = null)
 {
     public static string DirectoryPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "G600Studio", "Backups");
 
     private const string ProfileFormat = "G600Studio-profile-1";
 
-    public static string Save(int index, Profile profile)
+    public static string Save(int index, Profile profile, Dictionary<int, MapAction> actions)
     {
         Directory.CreateDirectory(DirectoryPath);
         var filename = Path.Combine(DirectoryPath, $"G600-mode-{index + 1}-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.json");
-        var backup = new BackupFile(ProfileFormat, index + 1, Convert.ToHexString(profile.Bytes));
+        var backup = new BackupFile(ProfileFormat, index + 1, Convert.ToHexString(profile.Bytes), actions);
         using var stream = new FileStream(filename, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         JsonSerializer.Serialize(stream, backup, new JsonSerializerOptions { WriteIndented = true });
         stream.Flush(true);
         return filename;
     }
 
-    public static Profile Read(string filename, int index)
+    public static Profile Read(string filename, int index, out Dictionary<int, MapAction>? actions)
     {
         using var stream = File.OpenRead(filename);
         if (stream.Length > 4096)
@@ -144,6 +144,8 @@ internal sealed record BackupFile(string Format, int Mode, string Report)
         var report = Convert.FromHexString(backup.Report);
         if (backup.Mode != index + 1 || report[0] != G600Device.ProfileId(index))
             throw new InvalidDataException("バックアップと同じモードを選んでください。");
+        actions = backup.Actions;
+        new BridgeSettings(MouseMap: actions).Validate();
         return new Profile(report);
     }
 }
